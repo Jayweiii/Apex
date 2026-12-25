@@ -172,6 +172,15 @@
   border-left-color: #4cc9f0;
   border-right-color: #4cc9f0;
 }
+.rush-stick[data-rush-stick="off"] {
+  opacity: 0;
+}
+/* Waiting for a thumb: bottom left, above the speed readout. */
+.rush-stick[data-rush-stick="rest"] {
+  left: calc(1rem + env(safe-area-inset-left));
+  bottom: calc(6.5rem + env(safe-area-inset-bottom));
+  opacity: 0.85;
+}
 .rush-knob {
   border: 3px solid #14151a;
   background: #f8f9fa;
