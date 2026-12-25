@@ -299,10 +299,53 @@ test.describe("Apex Rush", () => {
     // The touch lands on the play surface, not on something above it.
     expect(await page.evaluate(([px, py]) => document.elementFromPoint(px!, py!)?.closest("[data-rush-surface]") !== null, [x, y])).toBe(true);
     await surface.dispatchEvent("pointerdown", { pointerId: 11, pointerType: isMobile ? "touch" : "mouse", isPrimary: true, clientX: x, clientY: y, bubbles: true });
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     await expect.poll(() => num(page, "speed"), { timeout: 15_000 }).toBeGreaterThan(10);
     await surface.dispatchEvent("pointerup", { pointerId: 11, pointerType: isMobile ? "touch" : "mouse", isPrimary: true, clientX: x, clientY: y, bubbles: true });
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "0");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", isMobile ? "rest" : "off");
+  });
+
+  test("a joystick is always on screen on touch, and tapping its side steers that way", async ({ page, isMobile }) => {
+    await openMenu(page);
+    await activate(page, '[data-rush-track="buttonwillow-13cw"]', isMobile);
+    await activate(page, '[data-rush-mode="tt"]', isMobile);
+    await activate(page, "[data-rush-start]", isMobile);
+    const stick = page.locator(".rush-stick");
+    await expect(canvas(page)).toHaveAttribute("data-rush-phase", "racing", { timeout: 60_000 });
+    if (!isMobile) {
+      await expect(stick).toHaveCSS("opacity", "0"); // keys and mouse: nothing to clutter the view
+      return;
+    }
+    // Before anyone touches it: visible, inside the screen, clear of the speed readout and Nitro.
+    await expect(stick).toHaveAttribute("data-rush-stick", "rest");
+    expect(Number(await stick.evaluate((el) => getComputedStyle(el).opacity))).toBeGreaterThan(0.5);
+    const box = (await stick.boundingBox())!;
+    const view = page.viewportSize()!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThan(view.height);
+    for (const sel of ["[data-rush-nitro]", "[data-rush-charge]"]) {
+      const other = (await page.locator(sel).locator(sel.includes("charge") ? ".." : "xpath=.").boundingBox())!;
+      const overlap = box.x < other.x + other.width && other.x < box.x + box.width && box.y < other.y + other.height && other.y < box.y + box.height;
+      expect(overlap, `stick over ${sel}`).toBe(false);
+    }
+    // Real touches: press one side without dragging.
+    const cdp = await page.context().newCDPSession(page);
+    const cy = box.y + box.height / 2;
+    for (const dir of [-1, 1]) {
+      const x = box.x + box.width / 2 + dir * 36;
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: cy, id: 1 }] });
+      await expect(stick).toHaveAttribute("data-rush-stick", "held");
+      await expect.poll(async () => dir * (await num(page, "steer")), { timeout: 5_000 }).toBeGreaterThan(0.3);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await expect(stick).toHaveAttribute("data-rush-stick", "rest");
+      // Back where it waits.
+      expect(Math.round((await stick.boundingBox())!.x)).toBe(Math.round(box.x));
+    }
+    // The menu has no stick behind it.
+    await page.locator("[data-rush-pause]").tap();
+    await expect(stick).toHaveAttribute("data-rush-stick", "off");
+    await page.locator("[data-rush-resume]").tap();
+    await expect(stick).toHaveAttribute("data-rush-stick", "rest");
   });
 
   test("touch events alone drive the stick (fallback when no pointer events arrive)", async ({ page, isMobile }) => {
@@ -322,13 +365,13 @@ test.describe("Apex Rush", () => {
         [type, dx],
       );
     await touch("touchstart", 0);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     await expect.poll(() => num(page, "speed"), { timeout: 15_000 }).toBeGreaterThan(10);
     const h0 = await num(page, "heading");
     await touch("touchmove", -45);
     await expect.poll(async () => (await num(page, "heading")) - h0, { timeout: 4_000 }).toBeGreaterThan(0.2);
     await touch("touchend", -45);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "0");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", isMobile ? "rest" : "off");
   });
 
   test("a real touch held on the BUILDING TRACK overlay takes the stick and steers once it unmounts", async ({ page, isMobile, browserName }) => {
@@ -368,10 +411,10 @@ test.describe("Apex Rush", () => {
     await expect(overlay).toBeHidden({ timeout: 60_000 });
     // The same finger keeps moving after the overlay unmounted under it.
     for (let i = 1; i <= 6; i++) await touch("touchMove", x - i * 12);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     await expect.poll(async () => Math.abs(await num(page, "steer")), { timeout: 15_000 }).toBeGreaterThan(0.3);
     await touch("touchEnd", x - 72);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "0");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", isMobile ? "rest" : "off");
   });
 
   test("a press whose finger-up never arrived does not block the next press", async ({ page, isMobile }) => {
@@ -384,16 +427,16 @@ test.describe("Apex Rush", () => {
     const at = (id: number, fx: number) => ({ pointerId: id, pointerType: type, isPrimary: true, clientX: box.x + box.width * fx, clientY: box.y + box.height * 0.75, bubbles: true });
     // A press, then its end is lost (iOS can swallow it).
     await surface.dispatchEvent("pointerdown", at(21, 0.3));
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     const leftA = await page.locator(".rush-stick").evaluate((el) => (el as HTMLElement).style.left);
     await page.waitForTimeout(300);
     // The next press, the only finger down, takes the stick where it lands.
     await surface.dispatchEvent("pointerdown", at(22, 0.7));
     await expect.poll(() => page.locator(".rush-stick").evaluate((el) => (el as HTMLElement).style.left)).not.toBe(leftA);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     // An up that lands somewhere other than the play surface still lets go.
     await page.locator("body").dispatchEvent("pointerup", at(22, 0.7));
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "0");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", isMobile ? "rest" : "off");
   });
 
   test("holding still: a cancelled pointer keeps the stick while the finger is down", async ({ page, isMobile }) => {
@@ -421,19 +464,19 @@ test.describe("Apex Rush", () => {
       );
     await send("pointerdown", 0);
     await send("touchstart", 0);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     await expect.poll(() => num(page, "speed"), { timeout: 15_000 }).toBeGreaterThan(10);
     // iOS's long-press gesture cancels the pointer; the thumb has not lifted.
     await send("pointercancel", 0);
     await page.waitForTimeout(300);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "1");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", "held");
     // The stick keeps following the finger, now through its touches.
     const h0 = await num(page, "heading");
     await send("touchmove", -45);
     await expect.poll(async () => (await num(page, "heading")) - h0, { timeout: 4_000 }).toBeGreaterThan(0.2);
     // Lifting the finger lets go.
     await send("touchend", -45);
-    await expect(page.locator(".rush-stick")).toHaveCSS("opacity", "0");
+    await expect(page.locator(".rush-stick")).toHaveAttribute("data-rush-stick", isMobile ? "rest" : "off");
   });
 
   test("buttons press on the first tap even when the browser drops the click", async ({ page, isMobile }) => {

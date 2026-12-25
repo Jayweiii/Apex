@@ -47,6 +47,10 @@ type Results = {
 const TOUCH_ID_BASE = 1_000_000;
 /** A pointer and a touch this close together are the same press. */
 const SAME_PRESS_MS = 150;
+/** Presses on these are for the control itself, never the stick. */
+const NOT_STICK = "button, a, input, select, textarea, summary, [role=button], [data-rush-paused], [data-bug-report-sheet]";
+/** A press this close to the resting stick's centre (in radii) takes hold of it where it is. */
+const REST_GRAB = 1.2;
 const ORDINAL = ["1ST", "2ND", "3RD", "4TH", "5TH", "6TH", "7TH", "8TH"];
 const INTRO_S = 3.2;
 const COUNTDOWN_S = 3;
@@ -155,6 +159,7 @@ export function RushRace({
   const debugPanel = useRef<HTMLPreElement | null>(null);
   const placeStickRef = useRef<() => void>(() => {});
   const releaseStickRef = useRef<() => void>(() => {});
+  const aimStickRef = useRef<(x: number, y: number) => void>(() => {});
 
   /** Last pointer/touch event seen anywhere (for the bug report). */
   const lastEvent = useRef({ type: "none", t: 0 });
@@ -255,7 +260,9 @@ export function RushRace({
       const onTouchStart = (e: TouchEvent) => {
         const st = stick.current;
         const t = e.changedTouches[0];
-        if (!t || (e.target instanceof Element && e.target.closest("button"))) return;
+        if (!t || (e.target instanceof Element && e.target.closest(NOT_STICK))) return;
+        const ph = phaseRef.current;
+        if (ph === "paused" || ph === "error" || ph === "finished") return;
         const now = performance.now();
         if (st.id >= 0 && st.id < TOUCH_ID_BASE && now - st.since < SAME_PRESS_MS) {
           // The pointer for this same finger just took the stick: remember the finger.
@@ -269,10 +276,7 @@ export function RushRace({
         st.id = TOUCH_ID_BASE + t.identifier;
         st.touch = t.identifier;
         st.since = now;
-        st.ox = p.x;
-        st.oy = p.y;
-        st.dx = 0;
-        st.dy = 0;
+        aimStickRef.current(p.x, p.y);
         audioRef.current?.unlock();
         placeStickRef.current();
       };
@@ -297,15 +301,18 @@ export function RushRace({
           releaseStickRef.current();
         }
       };
-      surface.addEventListener("touchstart", onTouchStart);
-      surface.addEventListener("touchmove", onTouchMove);
-      surface.addEventListener("touchend", onTouchEnd);
-      surface.addEventListener("touchcancel", onTouchEnd);
+      // On the whole race screen, so a touch the browser routes to another
+      // layer still drives. Buttons and menus are skipped above.
+      const root = surface.closest<HTMLElement>("[data-rush-race]") ?? surface;
+      root.addEventListener("touchstart", onTouchStart);
+      root.addEventListener("touchmove", onTouchMove);
+      root.addEventListener("touchend", onTouchEnd);
+      root.addEventListener("touchcancel", onTouchEnd);
       cleanups.push(() => {
-        surface.removeEventListener("touchstart", onTouchStart);
-        surface.removeEventListener("touchmove", onTouchMove);
-        surface.removeEventListener("touchend", onTouchEnd);
-        surface.removeEventListener("touchcancel", onTouchEnd);
+        root.removeEventListener("touchstart", onTouchStart);
+        root.removeEventListener("touchmove", onTouchMove);
+        root.removeEventListener("touchend", onTouchEnd);
+        root.removeEventListener("touchcancel", onTouchEnd);
       });
     }
     // Pointer ends are watched on the window, so an up that lands somewhere
@@ -328,14 +335,11 @@ export function RushRace({
       if (st.id >= 0 || !surface || ph === "paused" || ph === "error" || ph === "finished") return;
       // Only presses inside the race (not the Vercel toolbar or dev overlay).
       if (!(e.target instanceof Node) || !surface.closest("[data-rush-race]")?.contains(e.target)) return;
-      if (e.target instanceof Element && e.target.closest("button, a, input, select, textarea, summary, [role=button], [data-rush-paused]")) return;
+      if (e.target instanceof Element && e.target.closest(NOT_STICK)) return;
       const rect = surface.getBoundingClientRect();
       st.id = e.pointerId;
       st.since = performance.now();
-      st.ox = e.clientX - rect.left;
-      st.oy = e.clientY - rect.top;
-      st.dx = 0;
-      st.dy = 0;
+      aimStickRef.current(e.clientX - rect.left, e.clientY - rect.top);
       audioRef.current?.unlock();
       try {
         surface.setPointerCapture(e.pointerId);
@@ -780,6 +784,11 @@ export function RushRace({
         setText(flashEl.current, "");
         flashUntil = 0;
       }
+      // Tilt readings starting or stopping swaps the resting stick out or in.
+      if (stick.current.id < 0 && touch) {
+        const want = ph !== "paused" && ph !== "finished" && !tilt.current?.live(now) ? "rest" : "off";
+        if (stickBase.current && stickBase.current.dataset.rushStick !== want) placeStickRef.current();
+      }
       if (hintEl.current) hintEl.current.style.opacity = ph === "intro" || ph === "countdown" ? "1" : "0";
       if (wrongEl.current) wrongEl.current.style.opacity = world.wrongWayT > 1 ? "1" : "0";
       if (linesEl.current) linesEl.current.style.opacity = player.boostT > 0 ? "1" : "0";
@@ -843,7 +852,7 @@ export function RushRace({
       document.removeEventListener("visibilitychange", onVisibility);
       renderer.dispose();
     };
-  }, [level, mode, look, raceKey, changePhase, online]);
+  }, [level, mode, look, raceKey, changePhase, online, touch]);
 
   // ── Keyboard ──
   useEffect(() => {
@@ -900,16 +909,45 @@ export function RushRace({
   }, [changePhase, resume]);
 
   // ── Touch / mouse stick ──
+  /** The resting stick shows while racing by thumb (not while tilt is steering). */
+  const restWanted = () => {
+    const ph = phaseRef.current;
+    return touch && (ph === "intro" || ph === "countdown" || ph === "racing") && !tilt.current?.live(performance.now());
+  };
+  /**
+   * A press at x, y (surface px). On the resting stick it takes hold of it, so
+   * tapping its left side steers left; anywhere else the stick comes to the thumb.
+   */
+  const aimStick = (x: number, y: number) => {
+    const st = stick.current;
+    const base = stickBase.current;
+    st.ox = x;
+    st.oy = y;
+    if (base?.dataset.rushStick === "rest") {
+      const cx = base.offsetLeft + STICK_RADIUS;
+      const cy = base.offsetTop + STICK_RADIUS;
+      if (Math.hypot(x - cx, y - cy) <= STICK_RADIUS * REST_GRAB) {
+        st.ox = cx;
+        st.oy = cy;
+      }
+    }
+    st.dx = x - st.ox;
+    st.dy = y - st.oy;
+  };
   const placeStick = () => {
     const st = stick.current;
     const base = stickBase.current;
     const knob = stickKnob.current;
     if (!base || !knob) return;
     if (st.id < 0) {
-      base.style.opacity = "0";
+      // Nobody is holding it: on touch screens it waits in its corner (rush.css), so there is always a stick to see.
+      base.dataset.rushStick = restWanted() ? "rest" : "off";
+      base.style.left = "";
+      base.style.top = "";
+      knob.style.transform = "";
       return;
     }
-    base.style.opacity = "1";
+    base.dataset.rushStick = "held";
     base.style.left = `${st.ox - STICK_RADIUS}px`;
     base.style.top = `${st.oy - STICK_RADIUS}px`;
     const len = Math.hypot(st.dx, st.dy);
@@ -927,6 +965,7 @@ export function RushRace({
   useEffect(() => {
     placeStickRef.current = placeStick;
     releaseStickRef.current = releaseStick;
+    aimStickRef.current = aimStick;
   });
   // A phase change can remount overlays under a held finger: redraw the stick.
   useEffect(() => {
@@ -946,10 +985,7 @@ export function RushRace({
     const rect = e.currentTarget.getBoundingClientRect();
     st.id = e.pointerId;
     st.since = now;
-    st.ox = e.clientX - rect.left;
-    st.oy = e.clientY - rect.top;
-    st.dx = 0;
-    st.dy = 0;
+    aimStick(e.clientX - rect.left, e.clientY - rect.top);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -985,7 +1021,8 @@ export function RushRace({
         <div
           ref={stickBase}
           aria-hidden
-          className="rush-stick pointer-events-none absolute opacity-0"
+          data-rush-stick="off"
+          className="rush-stick pointer-events-none absolute"
           style={{ width: STICK_RADIUS * 2, height: STICK_RADIUS * 2 }}
         >
           <div ref={stickKnob} className="rush-knob absolute" style={{ left: STICK_RADIUS - 22, top: STICK_RADIUS - 22, width: 38, height: 38 }} />
